@@ -1,0 +1,259 @@
+# Goodman Dial thermostat dashboard (Home Assistant, built-in cards only; no HACS needed)
+#
+# Install:
+#   Settings -> Dashboards -> + Add dashboard -> "New dashboard from scratch" -> name it "Thermostat"
+#   Open it -> pencil (Edit) -> three dots -> Raw configuration editor -> replace everything with this file -> Save.
+#
+# Entity IDs assume the ESPHome friendly_name "Goodman Dial" (prefix goodman_dial_).
+# If the device is in an area, HA may add the area name, e.g. living_room_goodman_dial_.
+# If yours differ, find/replace "goodman_dial_" with your prefix (Developer tools > States shows the real IDs).
+
+title: Thermostat
+views:
+  - title: Thermostat
+    path: thermostat
+    icon: mdi:thermostat
+    type: sections
+    max_columns: 3
+    sections:
+
+      # ---------------- control ----------------
+      - type: grid
+        cards:
+          - type: heading
+            heading: Control
+            icon: mdi:thermostat
+            badges:
+              - type: entity
+                entity: binary_sensor.goodman_dial_joined_network
+                show_state: true
+                color: green
+          - type: thermostat
+            entity: climate.goodman_dial_thermostat
+            name: House
+            show_current_as_primary: true
+            features:
+              - type: climate-hvac-modes
+                hvac_modes: ["off", heat, cool]
+              - type: climate-fan-modes
+                style: dropdown
+          - type: tile
+            entity: switch.goodman_dial_control_enabled
+            name: Control enabled
+            color: green
+            vertical: true
+            features_position: bottom
+            grid_options: {columns: 6}
+          - type: tile
+            entity: switch.goodman_dial_emergency_heat
+            name: Emergency heat
+            color: red
+            vertical: true
+            grid_options: {columns: 6}
+          # Only shows when something needs attention
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: binary_sensor.goodman_dial_equipment_fault_active
+                state: "on"
+            card:
+              type: tile
+              entity: sensor.goodman_dial_equipment_fault
+              name: Equipment fault
+              icon: mdi:alert-circle
+              color: red
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: switch.goodman_dial_control_enabled
+                state: "off"
+            card:
+              type: markdown
+              content: >-
+                **Control is OFF**: the Dial is on the bus but not sending heat or cool calls.
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: binary_sensor.goodman_dial_joined_network
+                state: "off"
+            card:
+              type: markdown
+              content: >-
+                **Not connected to the HVAC bus.** Check the RS-485 wiring, or press Rejoin network below.
+
+      # ---------------- right now ----------------
+      - type: grid
+        cards:
+          - type: heading
+            heading: Right now
+            icon: mdi:home-thermometer
+          - type: tile
+            entity: sensor.goodman_dial_control_temperature
+            name: Room
+            icon: mdi:home-thermometer
+            grid_options: {columns: 4}
+          - type: tile
+            entity: sensor.goodman_dial_dial_room_humidity
+            name: Humidity
+            icon: mdi:water-percent
+            grid_options: {columns: 4}
+          - type: tile
+            entity: sensor.goodman_dial_outdoor_temperature
+            name: Outdoor
+            icon: mdi:sun-thermometer
+            grid_options: {columns: 4}
+          - type: tile
+            entity: sensor.goodman_dial_control_reason
+            name: Doing
+            icon: mdi:information-outline
+            grid_options: {columns: 12}
+          - type: tile
+            entity: sensor.goodman_dial_equipment_call
+            name: Sent to equipment
+            icon: mdi:send
+            grid_options: {columns: 12}
+          - type: tile
+            entity: sensor.goodman_dial_blower_request
+            name: Blower
+            icon: mdi:fan
+            grid_options: {columns: 6}
+          - type: tile
+            entity: sensor.goodman_dial_indoor_airflow
+            name: Airflow
+            icon: mdi:weather-windy
+            grid_options: {columns: 6}
+          - type: tile
+            entity: binary_sensor.goodman_dial_dehumidifying
+            name: Dehumidifying
+            color: blue
+            grid_options: {columns: 6}
+          - type: tile
+            entity: binary_sensor.goodman_dial_cooling_locked_out
+            name: Cool lockout
+            color: blue
+            grid_options: {columns: 6}
+
+      # ---------------- history ----------------
+      - type: grid
+        column_span: 2
+        cards:
+          - type: heading
+            heading: Last 24 hours
+            icon: mdi:chart-line
+          - type: history-graph
+            title: Temperatures
+            hours_to_show: 24
+            entities:
+              - entity: climate.goodman_dial_thermostat
+                name: Thermostat
+              - entity: sensor.goodman_dial_outdoor_temperature
+                name: Outdoor
+          - type: history-graph
+            title: Demand sent (%)
+            hours_to_show: 24
+            entities:
+              - entity: sensor.goodman_dial_heat_demand_sent
+                name: Heat
+              - entity: sensor.goodman_dial_cool_demand_sent
+                name: Cool
+              - entity: sensor.goodman_dial_backup_heat_demand_sent
+                name: Em heat
+              - entity: sensor.goodman_dial_dehumidify_demand_sent
+                name: Dehumidify
+          - type: history-graph
+            title: Humidity and airflow
+            hours_to_show: 24
+            entities:
+              - entity: sensor.goodman_dial_dial_room_humidity
+                name: Humidity
+              - entity: sensor.goodman_dial_indoor_airflow
+                name: Airflow
+
+      # ---------------- settings ----------------
+      - type: grid
+        cards:
+          - type: heading
+            heading: Comfort settings
+            icon: mdi:tune
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - type: section
+                label: Cycling
+              - entity: number.goodman_dial_heat_differential
+                name: Heat starts below setpoint
+              - entity: number.goodman_dial_cool_differential
+                name: Cool starts above setpoint
+              - type: section
+                label: Staging
+              - entity: number.goodman_dial_stage_1_minimum_run
+                name: Stage 1 minimum run
+              - entity: number.goodman_dial_stage_2_temperature_gap
+                name: Stage 2 if this far off
+              - entity: number.goodman_dial_stage_2_after
+                name: Stage 2 after
+              - type: section
+                label: Summer
+              - entity: switch.goodman_dial_dehumidify
+                name: Dehumidify
+              - entity: number.goodman_dial_dehumidify_target
+                name: Humidity target
+              - entity: number.goodman_dial_dehumidify_band
+                name: Stops this far below
+              - entity: number.goodman_dial_cool_lockout_below
+                name: No cooling below (outdoor)
+              - type: section
+                label: Sensor calibration
+              - entity: number.goodman_dial_room_sensor_calibration
+                name: Temperature offset
+              - entity: number.goodman_dial_humidity_calibration
+                name: Humidity offset
+
+      # ---------------- diagnostics ----------------
+      - type: grid
+        cards:
+          - type: heading
+            heading: Diagnostics
+            icon: mdi:stethoscope
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: sensor.goodman_dial_network_status
+                name: Bus status
+              - entity: sensor.goodman_dial_seconds_since_last_poll
+                name: Since last poll
+              - entity: sensor.goodman_dial_polls_answered
+                name: Polls answered
+              - entity: sensor.goodman_dial_network_drops
+                name: Network drops
+              - entity: sensor.goodman_dial_reply_time_average
+                name: Reply time
+              - entity: sensor.goodman_dial_blocked_messages
+              - entity: sensor.goodman_dial_interlock_events
+              - entity: sensor.goodman_dial_heat_demand_confirmed_by_heat_pump
+                name: Heat confirmed by heat pump
+              - entity: sensor.goodman_dial_cool_demand_confirmed_by_heat_pump
+                name: Cool confirmed by heat pump
+              - entity: sensor.goodman_dial_uptime
+                name: Uptime
+              - type: section
+                label: Actions
+              - entity: button.goodman_dial_rejoin_network
+                name: Rejoin network
+              - entity: button.goodman_dial_log_summary_now
+                name: Log summary
+              - entity: button.goodman_dial_restart
+                name: Restart Dial
+              - entity: text.goodman_dial_test_note
+                name: Log note
+              - type: section
+                label: Testing only (leave as shown)
+              - entity: switch.goodman_dial_network_enabled
+                name: Network enabled (ON)
+              - entity: switch.goodman_dial_read_only_requests
+                name: Status requests (ON)
+              - entity: switch.goodman_dial_use_simulated_temperature
+                name: Simulated temperature (OFF)
+              - entity: number.goodman_dial_simulated_room_temperature
+              - entity: switch.goodman_dial_log_every_frame
+                name: Log every frame (OFF)
