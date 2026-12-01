@@ -1,0 +1,1131 @@
+# Goodman ComfortNet (ClimateTalk) thermostat on the M5Stack Dial v1.1
+# goodman-comfortnet-thermostat by Fuzzy Stingray (MIT)  -  see README.md before flashing.
+#
+# Replaces a CTK02/CTK03/CTK04 communicating thermostat on the 4-wire (R, 1, 2, C) ComfortNet bus.
+#   - RS-485 module (Waveshare TTL TO RS485 (B)) on Port B: GPIO2 TX -> module RXD,
+#     GPIO1 RX <- module TXD through a 10k/20k divider (module TXD is ~4.8 V when powered from 5 V)
+#   - ENV III (SHT30) on Port A (GPIO13 SDA / GPIO15 SCL) = the room sensor (temperature + humidity).
+#     Home Assistant is NOT needed to run: no ENV III reading for 10 min = heating/cooling stops.
+#   - round screen: mode, setpoint, room temperature, what the system is doing
+#   - knob = setpoint (0.5 F steps); tap the screen or click = Off > Heat > Em Heat > Cool
+#     (applied 3 s after the last tap); long press = fan menu
+#
+# Put these files in the same folder as this YAML (/config/esphome/ in the ESPHome add-on):
+#   dial_pins.h (must be listed before comfortnet_node.h), comfortnet_monitor.h,
+#   comfortnet_node.h, comfortnet_control.h
+# Copy secrets.example.yaml to secrets.yaml (or add the keys to your existing one).
+#
+# Only ONE thermostat may be on the bus: remove the original thermostat before connecting this.
+
+substitutions:
+  thermostat_mac: "auto"
+
+esphome:
+  name: goodman-thermostat
+  friendly_name: Goodman Dial
+  comment: ComfortNet thermostat on M5Stack Dial
+  platformio_options:
+    board_build.flash_mode: dio
+  includes:
+    - dial_pins.h
+    - comfortnet_monitor.h
+    - comfortnet_node.h
+    - comfortnet_control.h
+  on_boot:
+    - priority: 800       # keep the Dial powered (battery power-hold pin; harmless on 5 V)
+      then:
+        - output.turn_on: power_hold
+    - priority: 600       # before Wi-Fi: Port B TX (GPIO2) idle-high at once
+      then:
+        - lambda: ctn::start("${thermostat_mac}");
+    - priority: -100      # after restore: apply the remembered switches and settings
+      then:
+        - lambda: |-
+            ctn::set_control_enabled(id(control_enabled).state);
+            ctl::stager().s.emergency_heat = id(emergency_heat).state;
+            ctl::stager().s.stage2_delta_f = id(stage2_gap).state;
+            ctl::stager().s.stage2_after_min = id(stage2_after).state;
+            ctl::stager().s.stage1_min_s = id(stage1_min).state;
+            tstat->set_heat_deadband(id(heat_diff).state * 5.0f / 9.0f);
+            tstat->set_cool_deadband(id(cool_diff).state * 5.0f / 9.0f);
+        - light.turn_on:
+            id: backlight
+            brightness: 100%
+        - script.execute: dim_later
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  hardware_uart: USB_SERIAL_JTAG     # keep logs off the Port B pins
+  tx_buffer_size: 2048
+  logs:
+    node: DEBUG
+    cn: INFO
+    cn.frame: DEBUG
+    climate: INFO
+    thermostat.climate: INFO
+
+api:
+  id: api_server
+  reboot_timeout: 0s        # keep running (and heating) if Home Assistant is down
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s        # keep running if Wi-Fi is down
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+globals:
+  - id: control_reason_text
+    type: std::string
+    initial_value: '"starting"'
+  - id: was_joined
+    type: bool
+    initial_value: "false"
+  - id: last_local_ms            # last reading from the Dial's own room sensor (ENV III)
+    type: uint32_t
+    initial_value: "0"
+  - id: last_touch_ms            # last knob/button/touch use (setpoint highlight, menu timeout)
+    type: uint32_t
+    initial_value: "0"
+  - id: screen_awake             # false while dimmed: the first tap only wakes the screen
+    type: bool
+    initial_value: "true"
+  - id: anim_frame
+    type: uint32_t
+    initial_value: "0"
+  - id: fan_angle                # fan icon rotation (radians)
+    type: float
+    initial_value: "0"
+  - id: menu_open                # fan menu showing
+    type: bool
+    initial_value: "false"
+  - id: menu_sel                 # 0 Auto, 1 Low, 2 Medium, 3 High
+    type: int
+    initial_value: "0"
+  - id: touch_down
+    type: bool
+    initial_value: "false"
+  - id: touch_start_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: touch_y
+    type: int
+    initial_value: "0"
+  - id: long_fired
+    type: bool
+    initial_value: "false"
+  - id: last_release_ms          # touch debounce: the panel sometimes drops a held touch for a moment
+    type: uint32_t
+    initial_value: "0"
+  - id: menu_opened_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: tap_pending
+    type: bool
+    initial_value: "false"
+  - id: cool_locked              # cooling lockout (outdoor too cold), with 2 F hysteresis
+    type: bool
+    initial_value: "false"
+  - id: pending_mode             # mode picked by tapping, not applied yet: -1 none, 0 Off, 1 Heat, 2 Em Heat, 3 Cool
+    type: int
+    initial_value: "-1"
+  - id: dehum_on                 # asking the heat pump to dehumidify (cool mode, room RH above target)
+    type: bool
+    initial_value: "false"
+
+interval:
+  - interval: 100ms                # long press = fan menu; menu timeout; animation frames
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          if (id(touch_down) && !id(long_fired) && now - id(touch_start_ms) >= 800) {
+            id(long_fired) = true;
+            id(tap_pending) = false;
+            id(wake).execute();
+            id(open_fan_menu).execute();
+          }
+          // (millis() again, not `now`: open_fan_menu above may have just set last_touch_ms > now)
+          if (id(menu_open) && millis() - id(last_touch_ms) > 6000) id(menu_open) = false;
+          // ---- a tap (released for 300 ms, not part of a long press)
+          if (id(tap_pending) && !id(touch_down) && now - id(last_release_ms) >= 300) {
+            id(tap_pending) = false;
+            const bool was_awake = id(screen_awake);
+            id(wake).execute();
+            id(last_touch_ms) = now;
+            if (was_awake && !(id(menu_open) && now - id(menu_opened_ms) < 700)) {
+              const int y = id(touch_y);
+              if (id(menu_open)) {                           // rows centred at y 75 / 110 / 145 / 180
+                const int row = (y - 57) / 35;
+                if (y >= 57 && row <= 3) id(apply_fan_choice).execute(row);
+                else id(menu_open) = false;
+              } else if (y < 80) {
+                id(cycle_mode).execute();                    // tap the mode (top of the screen)
+              }
+            }
+            id(screen).update();
+          }
+          static uint32_t last_draw = 0;
+          auto &n = ctn::node();
+          const bool moving = n.sent_demand[ctn::CH_HEAT] || n.sent_demand[ctn::CH_COOL] ||
+                              n.sent_demand[ctn::CH_BACKUP] ||
+                              (!std::isnan(cn::monitor().ah_fan_pct) && cn::monitor().ah_fan_pct > 0) ||
+                              n.sent_demand[ctn::CH_FAN];
+          if ((moving || id(menu_open) || now - id(last_touch_ms) < 3000) && now - last_draw >= 150) { last_draw = now; id(screen).update(); }
+  - interval: 20ms
+    then:
+      - lambda: |-
+          auto t = id(ha_time).now();
+          ctn::service(t.is_valid() ? t.strftime("%H:%M:%S") : std::string("--:--:--"),
+                       id(log_all_frames).state);
+  - interval: 60s
+    then:
+      - lambda: |-
+          ctn::summary();
+          ctn::control_summary();
+          ESP_LOGI("control", "reason: %s", id(control_reason_text).c_str());
+  # Thermostat decision -> staging/safety -> demands for the bus (every second)
+  - interval: 1s
+    then:
+      - lambda: |-
+          auto *t = tstat;   // the climate component (pointer)
+          ctl::Call call = ctl::Call::OFF;
+          switch (t->action) {
+            case climate::CLIMATE_ACTION_HEATING: call = ctl::Call::HEAT; break;
+            case climate::CLIMATE_ACTION_COOLING: call = ctl::Call::COOL; break;
+            case climate::CLIMATE_ACTION_FAN:     call = ctl::Call::FAN;  break;
+            default: break;
+          }
+          // The mode wins over the action: ESPHome can keep reporting HEATING/COOLING until its minimum
+          // run time ends, even after the mode is switched to OFF (seen on the Dial 2026-11-27).
+          const auto md = t->mode;
+          if (call == ctl::Call::HEAT && md != climate::CLIMATE_MODE_HEAT && md != climate::CLIMATE_MODE_HEAT_COOL)
+            call = ctl::Call::OFF;
+          if (call == ctl::Call::COOL && md != climate::CLIMATE_MODE_COOL && md != climate::CLIMATE_MODE_HEAT_COOL)
+            call = ctl::Call::OFF;
+          if (call == ctl::Call::FAN && md == climate::CLIMATE_MODE_OFF) call = ctl::Call::OFF;
+          // Cooling lockout: the heat pump is only approved for cooling above 55 F outdoor (IO-348M)
+          // without a low-ambient kit. Uses the heat pump's own outdoor sensor; unknown = keep last state.
+          const float od_f = cn::monitor().outdoor_f;
+          const float lock_f = id(cool_lockout_f).state;
+          if (!std::isnan(od_f)) {
+            if (od_f < lock_f) id(cool_locked) = true;
+            else if (od_f >= lock_f + 2.0f) id(cool_locked) = false;
+          }
+          const bool cool_blocked = (call == ctl::Call::COOL) && id(cool_locked);
+          if (cool_blocked) call = ctl::Call::OFF;
+          uint8_t fan = 0;
+          if (t->fan_mode.has_value()) {
+            switch (*t->fan_mode) {
+              case climate::CLIMATE_FAN_LOW:    fan = 0x32; break;   // 25 %  (CTK02 low)
+              case climate::CLIMATE_FAN_ON:
+              case climate::CLIMATE_FAN_MEDIUM: fan = 0x64; break;   // 50 %  (CTK02 on/medium)
+              case climate::CLIMATE_FAN_HIGH:   fan = 0x96; break;   // 75 %  (CTK02 high)
+              default: fan = 0; break;                                // auto
+            }
+          }
+          const float sp_c = (call == ctl::Call::COOL) ? t->target_temperature_high : t->target_temperature_low;
+          const float sp_f = sp_c * 9.0f / 5.0f + 32.0f;
+          const float room_f = std::isnan(t->current_temperature) ? NAN : t->current_temperature * 9.0f / 5.0f + 32.0f;
+          // Temperature freshness: simulated = always fresh; otherwise the age of the last ENV III reading.
+          // (Home Assistant is not needed for control at all.)
+          const uint32_t now_ms = millis();
+          float age_s = 0.0f;
+          if (!id(use_sim_temp).state)
+            age_s = id(last_local_ms) == 0 ? NAN : (now_ms - id(last_local_ms)) / 1000.0f;
+          const bool j = ctn::joined();
+          if (j && !id(was_joined)) ctl::stager().rejoined(now_ms / 1000.0);   // new join: restart in stage 1
+          // Control enabled OFF: keep the stager at the start of stage 1, so turning control back ON
+          // starts any call in stage 1 again (never straight into stage 2).
+          if (!id(control_enabled).state) ctl::stager().rejoined(now_ms / 1000.0);
+          id(was_joined) = j;
+          const ctl::Demands d = ctl::stager().update(call, sp_f, room_f, age_s, fan, now_ms / 1000.0);
+          ctn::set_demand(ctn::CH_HEAT, d.heat);
+          ctn::set_demand(ctn::CH_COOL, d.cool);
+          ctn::set_demand(ctn::CH_FAN, d.fan);
+          ctn::set_demand(ctn::CH_BACKUP, d.backup);
+          // Dehumidify (confirmed live 2026-11-28 with the CTK02): in cool mode, send 0x62 at 100 % while the
+          // room RH is above target; the heat pump then asks the air handler for 85 % cooling airflow
+          // (stage 1: 720 instead of 850 CFM). Like the CTK02, it is sent in cool mode whether or not the
+          // compressor is running, so it is already in place when the cool call starts. 0 % everywhere else.
+          {
+            const float rh = id(dial_room_rh).state;
+            const bool rh_fresh = !std::isnan(rh) && id(last_local_ms) != 0 && now_ms - id(last_local_ms) < 120000;
+            const bool cool_mode = (md == climate::CLIMATE_MODE_COOL || md == climate::CLIMATE_MODE_HEAT_COOL) &&
+                                   !id(cool_locked);
+            const float target = id(dehum_target).state, band = id(dehum_band).state;
+            const bool was = id(dehum_on);
+            if (!id(dehum_enabled).state || !cool_mode || !rh_fresh) id(dehum_on) = false;
+            else if (rh > target) id(dehum_on) = true;
+            else if (rh <= target - band) id(dehum_on) = false;
+            if (id(dehum_on) != was)
+              ESP_LOGI("control", "dehumidify %s (room %.0f%% RH, target %.0f%%)", id(dehum_on) ? "ON" : "OFF", rh, target);
+            ctn::set_demand(ctn::CH_DEHUM, id(dehum_on) ? 0xC8 : 0);
+          }
+          std::string reason = d.reason;
+          if (cool_blocked) {
+            char b[48];
+            snprintf(b, sizeof(b), "cool locked out, %.0f°F outside", od_f);
+            reason = b;
+          }
+          if (id(control_reason_text) != reason) {
+            ESP_LOGI("control", "%s", reason.c_str());
+            id(control_reason_text) = reason;
+          }
+
+# ---------------------------------------------------------------- Dial hardware
+output:
+  - platform: gpio
+    pin:
+      number: GPIO46
+      ignore_strapping_warning: true
+    id: power_hold
+  - platform: ledc
+    pin: GPIO9
+    id: backlight_pwm
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    id: backlight
+    name: "Dial backlight"
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0.3s
+
+i2c:
+  - id: internal_i2c              # touch + RTC (not used yet)
+    sda: GPIO11
+    scl: GPIO12
+    frequency: 400kHz
+  - id: port_a                    # ENV III
+    sda: GPIO13
+    scl: GPIO15
+    frequency: 100kHz
+
+spi:
+  id: spi_bus
+  mosi_pin: GPIO5
+  clk_pin: GPIO6
+
+font:
+  - file: "gfonts://Roboto@500"
+    id: f_big
+    size: 60
+    glyphs: " .-0123456789°F"
+  - file: "gfonts://Roboto@500"
+    id: f_mid
+    size: 22
+    glyphs: " !%()+,-./0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz°"
+  - file: "gfonts://Roboto"
+    id: f_small
+    size: 16
+    glyphs: " !%()+,-./0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz°"
+
+color:
+  - {id: c_heat, hex: "FF7A1A"}
+  - {id: c_heat2, hex: "FF3B1F"}
+  - {id: c_cool, hex: "2E9BFF"}
+  - {id: c_fan, hex: "2EC4B6"}
+  - {id: c_idle, hex: "3A3A3A"}
+  - {id: c_text, hex: "FFFFFF"}
+  - {id: c_dim, hex: "9A9A9A"}
+  - {id: c_warn, hex: "FFC300"}
+
+display:
+  - platform: mipi_spi
+    id: screen
+    model: GC9A01A
+    cs_pin: GPIO7
+    dc_pin: GPIO4
+    reset_pin: GPIO8
+    invert_colors: true
+    data_rate: 40MHz
+    buffer_size: 50%              # fewer redraw passes (was 1/6 = six passes per frame)
+    update_interval: 1s
+    lambda: |-
+      const int cx = 120, cy = 120;
+      auto *t = tstat;
+      auto &n = ctn::node();
+      auto &m = cn::monitor();
+      const uint32_t f = millis() / 150;            // animation clock (time-based: the lambda runs once per buffer slice)
+      const uint8_t heat = n.sent_demand[ctn::CH_HEAT], cool = n.sent_demand[ctn::CH_COOL];
+      const uint8_t back = n.sent_demand[ctn::CH_BACKUP], fan_d = n.sent_demand[ctn::CH_FAN];
+      const bool heating = heat || back, cooling = cool;
+      // stage actually running: heat pump's own capacity report (50 % = stage 1, 100 % = stage 2), else our demand
+      int stage = 0;
+      const float act = heating ? m.hp_heat_actual : (cooling ? m.hp_cool_actual : NAN);
+      const uint8_t dem = heating ? std::max(heat, back) : cool;
+      if (!std::isnan(act) && act > 0) stage = act >= 75 ? 2 : 1;
+      else if (dem) stage = dem > 0x3C ? 2 : 1;
+
+      // ---------- background animation
+      if (heating) {                                   // flickering flames rising from the bottom
+        const float scale = stage == 2 ? 1.35f : 1.0f;
+        for (int i = 0; i < 7; i++) {
+          const int bx = 48 + i * 24;
+          const float ph = i * 1.7f;
+          const float h = scale * (52 + 22 * sinf(f * 0.45f + ph) + 9 * sinf(f * 1.1f + ph * 2.3f));
+          const int w = 15 + (i % 2) * 3;
+          it.filled_triangle(bx - w, 236, bx + w, 236, bx + 4 * sinf(f * 0.6f + ph), 236 - (int) h, Color(0x5A, 0x14, 0x00));
+          it.filled_triangle(bx - w * 2 / 3, 236, bx + w * 2 / 3, 236, bx + 3 * sinf(f * 0.7f + ph), 236 - (int) (h * 0.68f), Color(0x8A, 0x30, 0x00));
+          it.filled_triangle(bx - w / 3, 236, bx + w / 3, 236, bx, 236 - (int) (h * 0.4f), Color(0xB0, 0x62, 0x00));
+        }
+      } else if (cooling) {                            // slowly turning snowflake + falling flakes
+        const float a0 = f * (stage == 2 ? 0.05f : 0.03f);
+        const Color sc(0x16, 0x36, 0x58);
+        for (int k = 0; k < 6; k++) {
+          const float a = a0 + k * 1.0471976f;
+          const float ca = cosf(a), sa = sinf(a);
+          it.line(cx, cy, cx + 88 * ca, cy + 88 * sa, sc);
+          for (float r : {48.0f, 70.0f}) {
+            const int px = cx + r * ca, py = cy + r * sa;
+            for (float d : {0.7854f, -0.7854f})
+              it.line(px, py, px + 18 * cosf(a + d), py + 18 * sinf(a + d), sc);
+          }
+        }
+        for (int i = 0; i < 10; i++) {
+          const int x = 30 + (i * 47) % 180;
+          const int y = (f * (2 + i % 3) + i * 53) % 240;
+          it.filled_circle(x + 4 * sinf(f * 0.2f + i), y, 2, Color(0x2C, 0x5F, 0x8F));
+        }
+      }
+
+      // ---------- ring = what the equipment is being asked to do
+      Color ring(0x3A, 0x3A, 0x3A);
+      if (heating) ring = stage == 2 ? Color(0xFF, 0x3B, 0x1F) : Color(0xFF, 0x7A, 0x1A);
+      else if (cooling) ring = Color(0x2E, 0x9B, 0xFF);
+      else if (fan_d) ring = Color(0x2E, 0xC4, 0xB6);
+      for (int r = 113; r <= 119; r++) it.circle(cx, cy, r, ring);
+
+      // ---------- fan menu (long press)
+      if (id(menu_open)) {
+        it.filled_circle(cx, cy, 112, Color(0x10, 0x10, 0x10));
+        it.print(cx, 40, id(f_small), id(c_dim), TextAlign::CENTER, "FAN");
+        static const char *names[4] = {"Auto", "Low", "Medium", "High"};
+        for (int i = 0; i < 4; i++) {
+          const int y = 75 + i * 35;
+          if (i == id(menu_sel)) it.filled_rectangle(55, y - 15, 130, 30, Color(0x1E, 0x4D, 0x48));
+          it.print(cx, y, id(f_mid), i == id(menu_sel) ? id(c_text) : id(c_dim), TextAlign::CENTER, names[i]);
+        }
+        it.print(cx, 212, id(f_small), id(c_dim), TextAlign::CENTER, "tap or turn + press");
+        return;
+      }
+
+      // ---------- mode (top, tap to change) and humidity
+      const char *mode = "OFF";
+      if (t->mode == climate::CLIMATE_MODE_HEAT) mode = id(emergency_heat).state ? "EM HEAT" : "HEAT";
+      else if (t->mode == climate::CLIMATE_MODE_COOL) mode = "COOL";
+      else if (t->mode == climate::CLIMATE_MODE_HEAT_COOL) mode = "AUTO";
+      else if (t->mode == climate::CLIMATE_MODE_FAN_ONLY) mode = "FAN";
+      Color mode_c = id(c_dim);
+      if (id(pending_mode) >= 0) {                     // picked by tapping, applied 3 s after the last tap
+        static const char *pnames[4] = {"OFF", "HEAT", "EM HEAT", "COOL"};
+        mode = pnames[id(pending_mode)];
+        mode_c = id(c_warn);
+      }
+      it.print(cx, 38, id(f_mid), mode_c, TextAlign::CENTER, mode);
+      if (!std::isnan(id(dial_room_rh).state)) {
+        if (id(dehum_on))                              // asking the heat pump to dehumidify
+          it.printf(cx, 62, id(f_small), id(c_cool), TextAlign::CENTER, "%.0f%% RH  drying", id(dial_room_rh).state);
+        else
+          it.printf(cx, 62, id(f_small), id(c_dim), TextAlign::CENTER, "%.0f%% RH", id(dial_room_rh).state);
+      }
+
+      // ---------- setpoint (highlighted for 3 s after a change)
+      const bool editing = millis() - id(last_touch_ms) < 3000;
+      if (t->mode == climate::CLIMATE_MODE_OFF) {
+        it.print(cx, 104, id(f_big), id(c_dim), TextAlign::CENTER, "--");
+      } else {
+        const float sp_c = (t->mode == climate::CLIMATE_MODE_COOL) ? t->target_temperature_high : t->target_temperature_low;
+        it.printf(cx, 104, id(f_big), editing ? id(c_warn) : id(c_text), TextAlign::CENTER, "%.1f°", roundf((sp_c * 9.0f / 5.0f + 32.0f) * 10.0f) / 10.0f);
+      }
+
+      // ---------- room temperature
+      if (std::isnan(t->current_temperature))
+        it.print(cx, 145, id(f_mid), id(c_warn), TextAlign::CENTER, "Room --");
+      else
+        it.printf(cx, 145, id(f_mid), id(c_text), TextAlign::CENTER, "Room %.1f°F", t->current_temperature * 9.0f / 5.0f + 32.0f);
+
+      // ---------- stage bars (left) and blower (right)
+      const Color stc = heating ? ring : (cooling ? ring : Color(0x50, 0x50, 0x50));
+      it.filled_rectangle(76, 176, 8, 10, stage >= 1 ? stc : Color(0x30, 0x30, 0x30));
+      it.filled_rectangle(88, 168, 8, 18, stage >= 2 ? stc : Color(0x30, 0x30, 0x30));
+      if (stage) it.print(100, 178, id(f_small), id(c_dim), TextAlign::CENTER_LEFT, stage == 2 ? "2" : "1");
+
+      float fan_pct = m.ah_fan_pct;                     // real blower speed reported by the air handler
+      // Air handler reports 0 (or nothing yet) while we're asking for the fan: show what we asked for
+      // (the fake air handler always reports 0; the real blower takes a few seconds to ramp).
+      if (std::isnan(fan_pct) || (fan_pct <= 0 && fan_d)) fan_pct = fan_d / 2.0f;
+      const Color fc = fan_pct > 0 ? Color(0x2E, 0xC4, 0xB6) : Color(0x50, 0x50, 0x50);
+      static uint32_t last_spin = 0;                    // advance once per frame, not once per buffer slice
+      if (millis() - last_spin > 100) { id(fan_angle) += fan_pct / 100.0f * 1.2f; last_spin = millis(); }
+      const int fx = 150, fy = 178;                     // bigger fan, speed % in the hub
+      const Color fb = fan_pct > 0 ? Color(0x1A, 0x80, 0x76) : Color(0x40, 0x40, 0x40);
+      for (int b = 0; b < 3; b++) {
+        const float a = id(fan_angle) + b * 2.0944f;
+        it.filled_triangle(fx, fy, fx + 20 * cosf(a), fy + 20 * sinf(a), fx + 20 * cosf(a + 0.8f), fy + 20 * sinf(a + 0.8f), fb);
+      }
+      it.filled_circle(fx, fy, 12, Color(0x10, 0x10, 0x10));
+      it.circle(fx, fy, 12, fc);
+      if (fan_pct > 0)
+        it.printf(fx, fy, id(f_small), id(c_text), TextAlign::CENTER, "%.0f", fan_pct);
+      if (fan_pct > 0 && !std::isnan(m.ah_cfm))
+        it.printf(174, 178, id(f_small), id(c_dim), TextAlign::CENTER_LEFT, "%.0f", m.ah_cfm);
+
+      // ---------- status
+      std::string st = id(control_reason_text);
+      Color sc2 = id(c_dim);
+      if (!ctn::joined()) { st = "not connected"; sc2 = id(c_warn); }
+      else if (m.ah_fault_crit || m.ah_fault_minor || m.hp_fault_crit || m.hp_fault_minor) {
+        // Equipment fault ("Call for Service"): the code is the unit's critical/minor fault byte, in hex.
+        char fb[40];
+        if (m.ah_fault_crit || m.ah_fault_minor)
+          snprintf(fb, sizeof(fb), "AH FAULT %02X", m.ah_fault_crit ? m.ah_fault_crit : m.ah_fault_minor);
+        else
+          snprintf(fb, sizeof(fb), "HP FAULT %02X", m.hp_fault_crit ? m.hp_fault_crit : m.hp_fault_minor);
+        st = fb; sc2 = Color(0xFF, 0x40, 0x40);
+      }
+      else if (!id(control_enabled).state) { st = "control OFF"; sc2 = id(c_warn); }
+      else if (st.rfind("cool locked", 0) == 0) {          // short form for the round screen
+        char lb[32]; snprintf(lb, sizeof(lb), "no cool: %.0f°F out", m.outdoor_f);
+        st = lb; sc2 = Color(0x2E, 0x9B, 0xFF);
+      }
+      else if (st.rfind("NO ROOM", 0) == 0) { st = "NO ROOM TEMP"; sc2 = id(c_warn); }
+      else if (m.hp_defrost) { st = "defrost"; sc2 = Color(0x2E, 0x9B, 0xFF); }
+      it.print(cx, 206, id(f_small), sc2, TextAlign::CENTER, st.c_str());
+
+touchscreen:
+  - platform: ft5x06
+    id: touch
+    i2c_id: internal_i2c
+    address: 0x38
+    display: screen
+    # If taps land in the wrong place (e.g. mode taps don't work), add:
+    # transform: {mirror_x: true, mirror_y: true}   (or swap_xy: true)
+    on_touch:
+      - lambda: |-
+          id(touch_down) = true;
+          ESP_LOGD("touch", "down x=%d y=%d (%u ms after last release)", touch.x, touch.y, (unsigned) (millis() - id(last_release_ms)));
+          // A "new" touch within 300 ms of a release is the same finger (the panel dropped it briefly):
+          // keep timing the original press instead of starting a new one.
+          if (millis() - id(last_release_ms) < 300) return;
+          id(long_fired) = false;
+          id(touch_start_ms) = millis();
+          id(touch_y) = touch.y;
+    on_release:
+      - lambda: |-
+          id(touch_down) = false;
+          ESP_LOGD("touch", "up after %u ms%s", (unsigned) (millis() - id(touch_start_ms)), id(long_fired) ? " (long press)" : "");
+          id(last_release_ms) = millis();
+          if (!id(long_fired)) id(tap_pending) = true;      // decided 300 ms later, once we know it's a real release
+
+script:
+  - id: nudge_setpoint             # knob: 0.5 F per detent on the active setpoint (or moves the fan menu)
+    mode: queued
+    parameters:
+      steps: int
+    then:
+      - script.execute: wake
+      - lambda: |-
+          id(last_touch_ms) = millis();
+          if (id(menu_open)) { id(menu_sel) = std::max(0, std::min(3, id(menu_sel) + (steps > 0 ? 1 : -1))); return; }
+          auto *t = tstat;
+          if (t->mode == climate::CLIMATE_MODE_OFF) return;
+          // Work in °F and snap to whole/half degrees, so the setpoint always lands on .0 or .5 °F
+          // (a value set elsewhere, e.g. 21.0 °C = 69.8 °F, gets pulled back onto the grid).
+          const bool cool = t->mode == climate::CLIMATE_MODE_COOL;
+          const float cur_f = (cool ? t->target_temperature_high : t->target_temperature_low) * 9.0f / 5.0f + 32.0f;
+          float f = roundf(cur_f * 2.0f) / 2.0f + 0.5f * steps;
+          f = cool ? std::max(62.0f, std::min(86.0f, f)) : std::max(50.0f, std::min(82.0f, f));
+          const float v = (f - 32.0f) * 5.0f / 9.0f;
+          auto call = t->make_call();
+          if (cool) call.set_target_temperature_high(v);
+          else call.set_target_temperature_low(v);
+          call.perform();
+  - id: wake
+    mode: restart
+    then:
+      - lambda: id(screen_awake) = true;
+      - light.turn_on:
+          id: backlight
+          brightness: 100%
+      - script.execute: dim_later
+  - id: dim_later
+    mode: restart
+    then:
+      - delay: 30s
+      - lambda: |-
+          id(screen_awake) = false;
+          id(menu_open) = false;
+      - light.turn_on:
+          id: backlight
+          brightness: 25%
+  - id: cycle_mode                 # Off > Heat > Em Heat > Cool > Off (picked now, applied 3 s after the last tap)
+    then:
+      - lambda: |-
+          int cur = id(pending_mode);
+          if (cur < 0) {
+            switch (tstat->mode) {
+              case climate::CLIMATE_MODE_OFF:  cur = 0; break;
+              case climate::CLIMATE_MODE_HEAT: cur = id(emergency_heat).state ? 2 : 1; break;
+              default:                         cur = 3; break;     // Cool (and Auto/Fan) -> next is Off
+            }
+          }
+          id(pending_mode) = (cur + 1) % 4;
+          ESP_LOGI("touch", "mode picked: %d (applies in 3 s)", id(pending_mode));
+      - component.update: screen
+      - script.execute: apply_mode
+  - id: apply_mode                 # restarted by every tap: only the mode you stop on is sent
+    mode: restart
+    then:
+      - delay: 3s
+      - lambda: |-
+          const int pm = id(pending_mode);
+          id(pending_mode) = -1;
+          if (pm < 0) return;
+          // Em Heat = mode HEAT + the Emergency heat switch. The stager does the safe handover
+          // (heat pump to 0 first, then backup heat, restarting in stage 1).
+          const bool want_em = (pm == 2);
+          if (id(emergency_heat).state != want_em) {
+            if (want_em) id(emergency_heat).turn_on(); else id(emergency_heat).turn_off();
+          }
+          const auto want = pm == 0 ? climate::CLIMATE_MODE_OFF
+                          : pm == 3 ? climate::CLIMATE_MODE_COOL : climate::CLIMATE_MODE_HEAT;
+          if (tstat->mode != want) {
+            auto call = tstat->make_call();
+            call.set_mode(want);
+            call.perform();
+          }
+          ESP_LOGI("touch", "mode applied: %d", pm);
+      - component.update: screen
+  - id: open_fan_menu
+    then:
+      - lambda: |-
+          int sel = 0;
+          if (tstat->fan_mode.has_value()) {
+            switch (*tstat->fan_mode) {
+              case climate::CLIMATE_FAN_LOW: sel = 1; break;
+              case climate::CLIMATE_FAN_ON:
+              case climate::CLIMATE_FAN_MEDIUM: sel = 2; break;
+              case climate::CLIMATE_FAN_HIGH: sel = 3; break;
+              default: sel = 0; break;
+            }
+          }
+          id(menu_sel) = sel;
+          id(menu_open) = true;
+          id(menu_opened_ms) = millis();
+          ESP_LOGI("touch", "fan menu opened");
+          id(last_touch_ms) = millis();
+      - component.update: screen
+  - id: apply_fan_choice
+    parameters:
+      choice: int
+    then:
+      - lambda: |-
+          static const climate::ClimateFanMode modes[4] = {climate::CLIMATE_FAN_AUTO, climate::CLIMATE_FAN_LOW,
+                                                            climate::CLIMATE_FAN_MEDIUM, climate::CLIMATE_FAN_HIGH};
+          auto call = tstat->make_call();
+          call.set_fan_mode(modes[std::max(0, std::min(3, choice))]);
+          call.perform();
+          id(menu_open) = false;
+          ESP_LOGI("touch", "fan menu: chose %d", choice);
+      - component.update: screen
+
+climate:
+  - platform: thermostat
+    id: tstat
+    name: "Thermostat"
+    sensor: control_temp
+    visual:
+      min_temperature: 10      # °C = 50 °F
+      max_temperature: 30      # °C = 86 °F
+      temperature_step:          # °C; 0.1 so HA doesn't snap °F setpoints onto a 0.5 °C grid
+        target_temperature: 0.1
+        current_temperature: 0.1
+    # Short-cycle protection (the heat pump also has its own delays)
+    min_heating_off_time: 300s
+    min_heating_run_time: 300s
+    min_cooling_off_time: 300s
+    min_cooling_run_time: 300s
+    min_idle_time: 30s
+    min_fanning_off_time: 30s
+    min_fanning_run_time: 30s
+    min_fan_mode_switching_time: 15s
+    # Cycle differential (°C here; the HA numbers below override them in °F):
+    # heat starts 1 °F below the setpoint and stops 0.5 °F above it.
+    heat_deadband: 0.56
+    heat_overrun: 0.28
+    cool_deadband: 0.56
+    cool_overrun: 0.28
+    # The bus commands are sent by the 1 s interval above, not by these actions.
+    heat_action:
+      - logger.log: "thermostat: heat call"
+    cool_action:
+      - logger.log: "thermostat: cool call"
+    idle_action:
+      - logger.log: "thermostat: idle"
+    fan_only_action:
+      - logger.log: "thermostat: fan only"
+    fan_mode_auto_action:
+      - logger.log: "fan: auto"
+    fan_mode_on_action:
+      - logger.log: "fan: on"
+    fan_mode_low_action:
+      - logger.log: "fan: low"
+    fan_mode_medium_action:
+      - logger.log: "fan: medium"
+    fan_mode_high_action:
+      - logger.log: "fan: high"
+    preset:
+      - name: Home
+        default_target_temperature_low: 20 °C    # 68 °F
+        default_target_temperature_high: 24 °C   # 75 °F
+    default_preset: Home
+    on_boot_restore_from: memory
+
+sensor:
+  - platform: sht3xd                     # M5Stack ENV III on Port A
+    i2c_id: port_a
+    address: 0x44
+    update_interval: 15s
+    temperature:
+      id: dial_room_temp_c
+      name: "Dial room temperature"
+      filters:
+        - lambda: return x + id(temp_offset_f).state * 5.0f / 9.0f;   # calibration (HA number, °F)
+      on_value:
+        - lambda: if (!std::isnan(x)) id(last_local_ms) = millis();
+    humidity:
+      id: dial_room_rh
+      name: "Dial room humidity"
+      accuracy_decimals: 0
+      filters:
+        - lambda: return std::max(0.0f, std::min(100.0f, x + id(rh_offset).state));   # calibration (HA number, %)
+  - platform: rotary_encoder
+    id: knob
+    pin_a:
+      number: GPIO40
+      mode: INPUT_PULLUP
+    pin_b:
+      number: GPIO41
+      mode: INPUT_PULLUP
+    resolution: 4
+    on_clockwise:
+      - script.execute: {id: nudge_setpoint, steps: 1}
+    on_anticlockwise:
+      - script.execute: {id: nudge_setpoint, steps: -1}
+  - platform: template
+    id: control_temp
+    name: "Control temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      // Room temperature = the Dial's own ENV III (SHT30) on Port A, already in °C.
+      // "Use simulated temperature" (bench tests only) overrides it.
+      if (id(use_sim_temp).state) return (id(sim_temp_f).state - 32.0f) * 5.0f / 9.0f;
+      return id(dial_room_temp_c).state;
+  - platform: template
+    name: "Heat demand sent"
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: return ctn::sent_pct(ctn::CH_HEAT);
+  - platform: template
+    name: "Cool demand sent"
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: return ctn::sent_pct(ctn::CH_COOL);
+  - platform: template
+    name: "Fan demand sent"
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: return ctn::sent_pct(ctn::CH_FAN);
+  - platform: template
+    name: "Backup heat demand sent"
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: return ctn::sent_pct(ctn::CH_BACKUP);
+  - platform: template
+    name: "Heat demand confirmed by heat pump"
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: return ctn::confirmed_pct(ctn::CH_HEAT);
+  - platform: template
+    name: "Cool demand confirmed by heat pump"
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: return ctn::confirmed_pct(ctn::CH_COOL);
+  - platform: template
+    name: "Seconds since last poll"
+    unit_of_measurement: s
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      float v = ctn::seconds_since_poll();
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Reply time average"
+    unit_of_measurement: ms
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: return ctn::node().st.reply.avg_us() / 1000.0f;
+  - platform: template
+    name: "Polls answered"
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return (float) ctn::node().st.poll_replies;
+  - platform: template
+    name: "Network drops"
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return (float) ctn::node().st.drops;
+  - platform: template
+    name: "Blocked messages"
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return (float) ctn::node().st.blocked;
+  - platform: template
+    name: "Interlock events"
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return (float) ctn::node().st.interlocks;
+  - platform: template
+    name: "Dehumidify demand sent"
+    icon: mdi:water-minus
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: return ctn::sent_pct(ctn::CH_DEHUM);
+  - platform: template
+    name: "Blower request"           # what the air handler is running at: in a cool call the heat pump sets it
+    icon: mdi:fan                    # (stage 1: 36 % = dehumidifying, 42.5 % = normal)
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      float v = cn::monitor().ah_fan_pct;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Indoor airflow"
+    icon: mdi:weather-windy
+    unit_of_measurement: "CFM"
+    update_interval: 10s
+    lambda: |-
+      float v = cn::monitor().ah_cfm;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Outdoor temperature"
+    unit_of_measurement: "°F"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().outdoor_f;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: uptime
+    name: "Uptime"
+
+text_sensor:
+  - platform: template
+    name: "Equipment call"
+    update_interval: 2s
+    lambda: return ctn::equipment_call();
+  - platform: template
+    name: "Control reason"
+    update_interval: 2s
+    lambda: return id(control_reason_text);
+  - platform: template
+    name: "Network status"
+    update_interval: 2s
+    lambda: return ctn::status();
+  - platform: template
+    name: "Equipment fault"
+    icon: mdi:alert-circle
+    update_interval: 5s
+    lambda: |-
+      auto &m = cn::monitor();
+      if (!m.ah_fault_crit && !m.ah_fault_minor && !m.hp_fault_crit && !m.hp_fault_minor) return std::string("none");
+      char b[96]; std::string out;
+      if (m.ah_fault_crit || m.ah_fault_minor) {
+        snprintf(b, sizeof(b), "Air handler critical %02X minor %02X", m.ah_fault_crit, m.ah_fault_minor); out = b;
+      }
+      if (m.hp_fault_crit || m.hp_fault_minor) {
+        snprintf(b, sizeof(b), "%sHeat pump critical %02X minor %02X", out.empty() ? "" : " | ", m.hp_fault_crit, m.hp_fault_minor);
+        out += b;
+      }
+      return out;
+  - platform: template
+    name: "Thermostat MAC"
+    update_interval: 60s
+    lambda: return ctn::mac_string();
+
+binary_sensor:
+  - platform: gpio
+    id: dial_button
+    pin:
+      number: GPIO42
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    on_multi_click:
+      - timing:                      # short press: choose in the fan menu, else Off > Heat > Em Heat > Cool > Off
+          - ON for at most 0.8s
+          - OFF for at least 0.2s
+        then:
+          - script.execute: wake
+          - lambda: |-
+              if (id(menu_open)) { id(apply_fan_choice).execute(id(menu_sel)); return; }
+              id(cycle_mode).execute();
+      - timing:                      # hold 1 s: open the fan menu
+          - ON for at least 1s
+        then:
+          - script.execute: wake
+          - script.execute: open_fan_menu
+  - platform: template
+    name: "Equipment fault active"
+    device_class: problem
+    lambda: |-
+      auto &m = cn::monitor();
+      return m.ah_fault_crit || m.ah_fault_minor || m.hp_fault_crit || m.hp_fault_minor;
+  - platform: template
+    name: "Dehumidifying"
+    icon: mdi:water-percent
+    lambda: return id(dehum_on);
+  - platform: template
+    name: "Cooling locked out"
+    icon: mdi:snowflake-off
+    lambda: return id(cool_locked);
+  - platform: template
+    name: "Joined network"
+    device_class: connectivity
+    lambda: return ctn::joined();
+
+switch:
+  - platform: template
+    name: "Control enabled"
+    id: control_enabled
+    icon: mdi:shield-check
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - lambda: ctn::set_control_enabled(true);
+    turn_off_action:
+      - lambda: ctn::set_control_enabled(false);
+  - platform: template
+    name: "Emergency heat"
+    id: emergency_heat
+    icon: mdi:fire-alert
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - lambda: ctl::stager().s.emergency_heat = true;
+    turn_off_action:
+      - lambda: ctl::stager().s.emergency_heat = false;
+  - platform: template
+    name: "Dehumidify"               # master switch for summer humidity control
+    id: dehum_enabled
+    icon: mdi:water-percent
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    name: "Use simulated temperature"
+    id: use_sim_temp
+    icon: mdi:test-tube
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    name: "Network enabled"
+    icon: mdi:lan-connect
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_on_action:
+      - lambda: ctn::node().enabled = true;
+    turn_off_action:
+      - lambda: ctn::node().enabled = false;
+  - platform: template
+    name: "Read-only requests"
+    icon: mdi:thermometer-lines
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: ctn::node().requests_enabled = true;
+    turn_off_action:
+      - lambda: ctn::node().requests_enabled = false;
+  - platform: template
+    name: "Log every frame"
+    id: log_all_frames
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+number:
+  - platform: template
+    name: "Room sensor calibration"
+    id: temp_offset_f
+    icon: mdi:thermometer-plus
+    unit_of_measurement: "°F"
+    min_value: -5
+    max_value: 5
+    step: 0.1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Humidity calibration"
+    id: rh_offset
+    icon: mdi:water-percent
+    unit_of_measurement: "%"
+    min_value: -20
+    max_value: 20
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Simulated room temperature"
+    id: sim_temp_f
+    unit_of_measurement: "°F"
+    min_value: 50
+    max_value: 90
+    step: 0.5
+    initial_value: 68
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Heat differential"
+    id: heat_diff
+    icon: mdi:thermometer-chevron-down
+    unit_of_measurement: "°F"
+    min_value: 0.5
+    max_value: 3
+    step: 0.5
+    initial_value: 1
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: tstat->set_heat_deadband(x * 5.0f / 9.0f);
+  - platform: template
+    name: "Cool differential"
+    id: cool_diff
+    icon: mdi:thermometer-chevron-up
+    unit_of_measurement: "°F"
+    min_value: 0.5
+    max_value: 3
+    step: 0.5
+    initial_value: 1
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: tstat->set_cool_deadband(x * 5.0f / 9.0f);
+  - platform: template
+    name: "Stage 2 temperature gap"
+    id: stage2_gap
+    unit_of_measurement: "°F"
+    min_value: 1
+    max_value: 5
+    step: 0.5
+    initial_value: 2
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: ctl::stager().s.stage2_delta_f = x;
+  - platform: template
+    name: "Stage 1 minimum run"
+    id: stage1_min
+    icon: mdi:timer-sand
+    unit_of_measurement: "s"
+    min_value: 30
+    max_value: 600
+    step: 30
+    initial_value: 60
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: ctl::stager().s.stage1_min_s = x;
+  - platform: template
+    name: "Cool lockout below"
+    id: cool_lockout_f
+    icon: mdi:snowflake-thermometer
+    unit_of_measurement: "°F"
+    min_value: 40
+    max_value: 70
+    step: 1
+    initial_value: 55
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Dehumidify target"
+    id: dehum_target
+    icon: mdi:water-percent
+    unit_of_measurement: "%"
+    min_value: 35
+    max_value: 65
+    step: 1
+    initial_value: 50
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Dehumidify band"          # stops this far below the target (starts just above it)
+    id: dehum_band
+    icon: mdi:arrow-expand-vertical
+    unit_of_measurement: "%"
+    min_value: 1
+    max_value: 5
+    step: 1
+    initial_value: 2
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Stage 2 after"
+    id: stage2_after
+    unit_of_measurement: "min"
+    min_value: 10
+    max_value: 60
+    step: 5
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: ctl::stager().s.stage2_after_min = x;
+
+button:
+  - platform: template
+    name: "Rejoin network"
+    on_press:
+      - lambda: ctn::rejoin();
+  - platform: template
+    name: "Log summary now"
+    on_press:
+      - lambda: |-
+          ctn::summary();
+          ctn::control_summary();
+  - platform: restart
+    name: "Restart"
+
+text:
+  - platform: template
+    name: "Test note"
+    mode: text
+    optimistic: true
+    set_action:
+      - lambda: cn::monitor().mark(x);
