@@ -1,0 +1,9 @@
+secrets.yaml
+.esphome/
+**/.esphome/
+__pycache__/
+*.pyc
+*.log
+*.out
+tests/build/
+.DS_Store
