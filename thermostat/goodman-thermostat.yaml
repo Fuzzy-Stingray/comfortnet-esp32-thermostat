@@ -139,9 +139,9 @@ globals:
   - id: tap_pending
     type: bool
     initial_value: "false"
-  - id: cool_locked              # cooling lockout (outdoor too cold), with 2 F hysteresis
+  - id: cool_locked              # cooling lockout (outdoor too cold or unknown), with 2 F hysteresis
     type: bool
-    initial_value: "false"
+    initial_value: "true"      # fail safe: no cooling until a fresh outdoor reading says it's warm enough
   - id: pending_mode             # mode picked by tapping, not applied yet: -1 none, 0 Off, 1 Heat, 2 Em Heat, 3 Cool
     type: int
     initial_value: "-1"
@@ -220,13 +220,15 @@ interval:
             call = ctl::Call::OFF;
           if (call == ctl::Call::FAN && md == climate::CLIMATE_MODE_OFF) call = ctl::Call::OFF;
           // Cooling lockout: the heat pump is only approved for cooling above 55 F outdoor (IO-348M)
-          // without a low-ambient kit. Uses the heat pump's own outdoor sensor; unknown = keep last state.
+          // without a low-ambient kit. Uses the heat pump's own outdoor sensor. FAIL SAFE: no reading yet,
+          // or none for 10 minutes (heat pump not answering, Read-only requests OFF) = cooling locked.
           const float od_f = cn::monitor().outdoor_f;
+          const float od_age = cn::outdoor_age_s();
+          const bool od_fresh = !std::isnan(od_f) && !std::isnan(od_age) && od_age < 600.0f;
           const float lock_f = id(cool_lockout_f).state;
-          if (!std::isnan(od_f)) {
-            if (od_f < lock_f) id(cool_locked) = true;
-            else if (od_f >= lock_f + 2.0f) id(cool_locked) = false;
-          }
+          if (!od_fresh) id(cool_locked) = true;
+          else if (od_f < lock_f) id(cool_locked) = true;
+          else if (od_f >= lock_f + 2.0f) id(cool_locked) = false;
           const bool cool_blocked = (call == ctl::Call::COOL) && id(cool_locked);
           if (cool_blocked) call = ctl::Call::OFF;
           uint8_t fan = 0;
@@ -280,7 +282,8 @@ interval:
           std::string reason = d.reason;
           if (cool_blocked) {
             char b[48];
-            snprintf(b, sizeof(b), "cool locked out, %.0f°F outside", od_f);
+            if (od_fresh) snprintf(b, sizeof(b), "cool locked out, %.0f°F outside", od_f);
+            else snprintf(b, sizeof(b), "cool locked out, no outdoor temperature");
             reason = b;
           }
           if (id(control_reason_text) != reason) {
@@ -503,7 +506,9 @@ display:
       }
       else if (!id(control_enabled).state) { st = "control OFF"; sc2 = id(c_warn); }
       else if (st.rfind("cool locked", 0) == 0) {          // short form for the round screen
-        char lb[32]; snprintf(lb, sizeof(lb), "no cool: %.0f°F out", m.outdoor_f);
+        char lb[32];
+        if (st.find("no outdoor") != std::string::npos) snprintf(lb, sizeof(lb), "no cool: no outdoor temp");
+        else snprintf(lb, sizeof(lb), "no cool: %.0f°F out", m.outdoor_f);
         st = lb; sc2 = Color(0x2E, 0x9B, 0xFF);
       }
       else if (st.rfind("NO ROOM", 0) == 0) { st = "NO ROOM TEMP"; sc2 = id(c_warn); }
@@ -949,11 +954,11 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
   - platform: template
-    name: "Use simulated temperature"
+    name: "Use simulated temperature"   # BENCH TESTS ONLY: replaces the room sensor
     id: use_sim_temp
     icon: mdi:test-tube
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_mode: ALWAYS_OFF            # never survives a restart, so a forgotten bench setting can't run the house
   - platform: template
     name: "Network enabled"
     icon: mdi:lan-connect

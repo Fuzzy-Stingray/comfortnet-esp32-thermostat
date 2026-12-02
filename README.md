@@ -18,13 +18,14 @@ It speaks the same protocol as the original thermostat. Two-stage heat and cool,
 - **Emergency heat** as a mode on the Dial (Off › Heat › Em Heat › Cool) and as a switch in Home Assistant.
 - **Fan:** Auto / Low / Medium / High (25 / 50 / 75 %).
 - **Summer dehumidify.** In cool mode it asks the heat pump to dehumidify when room humidity is above target. The heat pump then runs the blower at 85 % airflow for a colder, drier coil. See [docs/PROTOCOL.md](docs/PROTOCOL.md#dehumidify).
-- **Cooling lockout** below an outdoor temperature (default 55 °F, the heat pump manual's minimum without a low-ambient kit), using the heat pump's own outdoor sensor.
+- **Cooling lockout** below an outdoor temperature (default 55 °F, the heat pump manual's minimum without a low-ambient kit), using the heat pump's own outdoor sensor. It fails safe: cooling stays locked until a fresh outdoor reading arrives (about 30 s after joining), and locks again if no reading comes for 10 minutes.
 - **Fault alerts:** air handler and heat pump fault codes are shown on the Dial and in Home Assistant.
 - **Runs without Home Assistant.** The Dial's own temperature and humidity sensor (M5Stack ENV III) is the room sensor. Home Assistant is only for remote control and history.
 - **Safety:**
   - a **Control enabled** master switch;
   - minimum run and off times of 5 minutes;
-  - heating and cooling stop if the room sensor goes silent for 10 minutes.
+  - heating and cooling stop if the room sensor goes silent for 10 minutes;
+  - the bench-only **Use simulated temperature** switch always starts OFF after a restart.
   - Every demand also expires in the equipment **6 minutes** after its last refresh, so if the Dial dies the system stops by itself.
 - A **receive-only bus sniffer** (any ESP32) and a **fake air handler** (Python + USB RS-485 adapter) for safe bench testing.
 

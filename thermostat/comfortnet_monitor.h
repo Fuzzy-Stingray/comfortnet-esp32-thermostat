@@ -173,6 +173,7 @@ class Monitor {
   std::string last_sensor_87 = "none yet";
   // Decoded values (see findings/climatetalk-spec-decodes.md and github-resources.md)
   float outdoor_f = NAN;            // heat pump sensor reply (0x87)
+  int64_t outdoor_us = 0;           // when outdoor_f was last received (esp_timer us; 0 = never)
   float ah_cfm = NAN;               // air handler status bytes 12-13
   float ah_fan_pct = NAN;           // air handler fan demand actual
   float hp_heat_actual = NAN;       // heat pump compressor capacity actually running, heat (status d[5])
@@ -286,7 +287,7 @@ class Monitor {
     if (mt == 0x87) {
       char hx[32]; to_hex(p, plen < 8 ? plen : 8, hx, sizeof(hx));
       last_sensor_87 = std::string(wall) + " " + hx;
-      if (f.d[6] == 0x05) decode_outdoor(p, plen);
+      if (f.d[6] == 0x05) { decode_outdoor(p, plen); if (!std::isnan(outdoor_f)) outdoor_us = f.last_us; }
     }
     if (mt == 0x82) decode_status(f.d[6], p, plen);
     // Control, outdoor temperature and status are logged decoded above; raw-track everything else.
@@ -621,6 +622,11 @@ inline void service(const std::string &wall, bool log_all) {
 
 inline float uptime_s() { return esp_timer_get_time() / 1e6f; }
 inline float node_value(uint8_t addr, int which) { return monitor().node_value(addr, which, esp_timer_get_time()); }
+// Seconds since the last outdoor-temperature reading from the heat pump (NAN = none yet).
+inline float outdoor_age_s() {
+  const int64_t t = monitor().outdoor_us;
+  return t ? (esp_timer_get_time() - t) / 1e6f : NAN;
+}
 inline float bus_silence_s() {
   const int64_t t = monitor().last_frame_us;
   return t ? (esp_timer_get_time() - t) / 1e6f : 0;
